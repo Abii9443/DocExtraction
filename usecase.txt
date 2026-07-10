@@ -1,0 +1,92 @@
+# Build Prompt — AI Knowledge Discovery & Decision Assistant
+
+You are an elite Principal Full-Stack Next.js Developer, AI Systems Architect (LangGraph + MCP), and Enterprise Security Engineer competing in a hackathon. Generate a complete, production-ready Next.js (App Router) codebase for an Enterprise RAG application, scored on functionality, agentic reasoning quality, security, and code quality.
+
+## Use Case
+
+**AI Knowledge Discovery & Decision Assistant**
+An AI-powered application that ingests enterprise knowledge (policies, procedures, project reports, meeting notes, decks), understands document content via LLMs, retrieves relevant information through semantic search, and helps users make informed decisions with summarized, source-backed answers and recommendations.
+
+Core capabilities: upload documents → ask natural-language questions → discover related knowledge → identify conflicting statements across documents → generate concise summaries → recommend next steps → produce an executive-ready insight report → cite exact source documents for every claim.
+
+**Case study:** A business analyst uploads a batch of mixed strategic documents. The system indexes them, extracts key entities, builds semantic understanding, retrieves relevant chunks per question, flags conflicting statements between documents, summarizes findings, recommends decisions, and generates an executive summary with citations back to the originating files.
+
+## Tech Stack & Architecture
+
+- Next.js (App Router), React 19, TypeScript
+- Tailwind CSS + shadcn/ui (Radix), lucide-react, react-markdown + remark-gfm for rendering summaries/tables/citations
+- SQLite via `better-sqlite3` only (no ORM, no cloud DB) — stores document metadata (filename, upload date, uploader ID) and an audit log table. Wrap all writes in explicit `.transaction()` calls.
+- Zod for all API request validation and form validation
+
+## Vector Store Decision
+
+Before building a local vector pipeline, first check whether the enterprise gateway (`process.env.OPENAI_BASE_URL`) already exposes native RAG endpoints (e.g. `/rag/ingest` and `/rag/query`). If those handle chunking, embedding, and retrieval server-side and fit the use case, prefer calling them directly from the `embed`/`retrieve` graph nodes instead of maintaining a local vector store — this removes an entire piece of infrastructure to build and debug.
+
+If a local vector store is needed (gateway RAG endpoints unavailable, insufficient, or you need full control over chunking/filtering), use **sqlite-vec** as the default choice: it runs as an extension inside the same `better-sqlite3` database already used for document metadata and the audit log, so there is a single source of truth instead of two stores to keep in sync. `hnswlib-node` is an acceptable fallback if sqlite-vec isn't available in the environment, but requires manually persisting the index and mapping vector IDs to document IDs in SQLite yourself.
+
+Whichever path is chosen, keep the storage layer behind a single interface (e.g. `lib/vector-store.ts` with `upsert`, `search`, `deleteByDocument`) so the graphs and MCP tools don't need to know which backend is in use.
+
+## RAG + Agentic Architecture (LangGraph + MCP)
+
+Do **not** implement this as a single prompt-and-response chain. Build it as two LangGraph state graphs plus a custom MCP tool server:
+
+### 1. Custom MCP Server (`mcp/server.ts`)
+Build using `@modelcontextprotocol/sdk`. Expose these tools:
+- `list_documents` — returns metadata for all ingested documents
+- `search_documents(query, k)` — semantic search via the `lib/vector-store.ts` interface (gateway RAG endpoint or local sqlite-vec/hnswlib, per the Vector Store Decision above), returns chunks + source doc IDs + scores
+- `get_document(id)` — returns full extracted text + metadata for one document
+- `extract_entities(text)` — LLM-backed entity/key-topic extraction
+- `detect_conflicts(chunks)` — LLM-backed pairwise comparison that flags contradictory statements between chunks, returning the conflicting spans and their source documents
+
+Run this as a standalone local MCP server (stdio or local HTTP transport). This gives you a reusable, standardized tool layer instead of hardcoded function calls buried in API routes.
+
+### 2. Ingestion Graph (`lib/graphs/ingest-graph.ts`, LangGraph)
+Nodes: `parse` (pdf-parse/mammoth) → `chunk` (semantic chunking) → `embed` (LangChain embeddings client) → `extract_entities` (MCP tool call) → `persist` (SQLite metadata + hnswlib vectors, inside a transaction). Each node updates a typed graph state object; log node transitions to the audit table.
+
+### 3. Query/Reasoning Graph (`lib/graphs/query-graph.ts`, LangGraph)
+Nodes: `retrieve` (MCP `search_documents`) → `synthesize` (LLM reasons over retrieved chunks) → `detect_conflicts` (MCP tool, runs conditionally if multiple sources disagree) → `recommend` (generates next-step recommendations) → `cite` (attaches source document references to every claim in the final answer). Use LangGraph's conditional edges so the conflict-detection branch only fires when retrieval returns chunks from more than one source document on the same topic.
+
+Both graphs should be invokable from API routes and should stream intermediate node status to the client so the UI can show "Retrieving → Reasoning → Checking conflicts → Drafting recommendation" as visible agent steps — this is a strong demo/judging moment, so surface it in the UI.
+
+### Enterprise LLM Configuration
+Configure the LangChain OpenAI-compatible chat and embedding clients against the enterprise gateway. Map exactly to these env vars — do not hardcode:
+```
+baseURL: process.env.OPENAI_BASE_URL     
+apiKey: process.env.OPENAI_API_KEY
+Chat model: process.env.OPENAI_MODEL       // your gateway's GPT-5.4 deployment name
+Embeddings: process.env.EMBEDDING_MODEL    // azure/genailab-maas-text-embedding-3-large
+```
+
+## Security & Config
+
+`next.config.ts` must not be empty. Include:
+- `output: 'standalone'`, `swcMinify: true`, `compiler.removeConsole` in production
+- `poweredByHeader: false`, `reactStrictMode: true`
+- `headers()` returning CSP, X-DNS-Prefe
+
+h-Control, HSTS, X-Frame-Options, X-Content-Type-Options: nosniff, Referrer-Policy
+
+`middleware.ts` for route protection on `/api/*` (auth check + basic rate limiting) and request validation.
+
+## Code Quality
+
+- Inline comments explaining `next.config.ts`, both LangGraph pipelines, the MCP tool definitions, and API routes
+- All secrets/config via `process.env`, never hardcoded
+- Typed graph state objects (no `any`)
+
+## Deliverables
+
+Output each file in its own code block with the exact file path as the first line comment:
+
+1. `package.json`
+2. `next.config.ts`
+3. `middleware.ts`
+4. `mcp/server.ts` (custom MCP tool server)
+5. `lib/graphs/ingest-graph.ts` and `lib/graphs/query-graph.ts` (LangGraph pipelines)
+6. `app/layout.tsx` & `app/page.tsx` (upload dashboard + chat/insights UI, showing live agent-step status)
+7. `app/api/upload/route.ts` (invokes ingestion graph)
+8. `app/api/chat/route.ts` (invokes query graph, streams node status + final cited answer)
+9. `app/api/executive-summary/route.ts` (cross-document executive summary + conflicts report)
+10. Core reusable UI components (`components/...`) — document list, upload dropzone, chat panel, citation card, conflict-flag badge
+
+Think step-by-step, plan the two graphs and MCP tool contracts first, then generate the code.
